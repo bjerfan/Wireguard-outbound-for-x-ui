@@ -1,0 +1,33 @@
+# Wireguard outbound for x-ui
+
+Manage native Windscribe WireGuard tunnels on an Ubuntu host running x-ui or 3x-ui. Each managed tunnel has its own Linux interface, IPv4 routing table and source protection rule. The manager prints a Freedom outbound for Xray. You control when to apply it in the panel.
+
+## Run on the VPS
+
+Use a root shell on Ubuntu with systemd, Python 3, iproute2, curl and kernel WireGuard support. The manager installs missing WireGuard tools with apt. Review [the script](./windscribe-3xui.py) before running as root.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bjerfan/Wireguard-outbound-for-x-ui/main/windscribe-3xui.py -o /root/windscribe-3xui.py && python3 -I /root/windscribe-3xui.py
+```
+
+To reopen the installed copy, run `python3 -I /root/windscribe-3xui.py`.
+
+## Manage tunnels
+
+1. **Add** a first or additional tunnel. Enter the path to a Windscribe WireGuard file or a directory containing exactly one `.conf`. Give each active tunnel a unique keypair and IPv4 address.
+2. **Switch** the selected tunnel to another profile. Connections on that tunnel may drop. Update `sendThrough` in the panel if the address changes.
+3. **Restore** a previous profile for the selected tunnel. Check the printed JSON against the panel.
+4. **Print JSON** for the selected tunnel.
+5. **List** managed tunnels, service states, addresses, suggested tags and endpoints.
+6. **Remove** one tunnel. First detach its routes and outbound in the panel. Type the interface name to confirm. Private backups remain under `/etc/wireguard/.windscribe-removed/`.
+
+## Connect to 3x-ui
+
+In **Xray Settings → Outbounds**, append the printed JSON as a separate outbound. Keep the existing default first and check balancer tag prefixes. Test one client before moving production traffic. The script does not edit the panel database.
+
+## Scope and precautions
+
+- Supports one peer with a preshared key and a Windscribe IPv4 /32 address in 100.64.0.0/10. Imported hooks, IPv6 and DNS settings are ignored.
+- The guard applies to traffic sourced from the tunnel's IPv4 address. It does not cover unrelated DNS queries or other source addresses.
+- Verification contacts api.ipify.org or checkip.amazonaws.com to compare ordinary and tunnel exit IPs. Setup attempts rollback on failure. Keep a second SSH session open.
+- Keep profiles and backups private. Never commit VPN credentials. The manager has been tested with simulated Linux commands. Verify on a test host before production use.
