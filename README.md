@@ -18,8 +18,15 @@ To reopen the installed copy, run `python3 -I /root/windscribe-3xui.py`.
 2. **Switch** the selected tunnel to another profile. Connections on that tunnel may drop. Update `sendThrough` in the panel if the address changes.
 3. **Restore** a previous profile for the selected tunnel. Check the printed JSON against the panel.
 4. **Print JSON** for the selected tunnel.
-5. **List** managed tunnels, service states, addresses, suggested tags and endpoints.
+5. **List** managed tunnels, service states, addresses, suggested tags, restart schedules and endpoints.
 6. **Remove** one tunnel. First detach its routes and outbound in the panel. Type the interface name to confirm. Private backups remain under `/etc/wireguard/.windscribe-removed/`.
+7. **Schedule restarts** for one managed tunnel. Choose an interval of 1–10080 minutes, a daily time in 24-hour `HH:MM` on the server clock, or disable scheduling.
+
+## Scheduled restarts
+
+Schedules are off by default. Option 7 displays the server clock and the selected timer. Each schedule uses its own systemd timer and survives reboot. Interval timing starts from timer activation and repeats after each run finishes. Missed daily runs are skipped. Switching profiles keeps the schedule. Removing the tunnel removes its timer.
+
+A restart interrupts that tunnel's active connections. Stagger timers across tunnels. The job checks endpoint IPv4 resolution before restarting, avoids overlapping manager operations on that tunnel and leaves manually stopped tunnels stopped. A successful DNS check cannot guarantee a successful reconnect. Check the last result with `journalctl -u windscribe-restart-wg-usa.service -n 20 --no-pager`, substituting your interface name.
 
 ## Connect to 3x-ui
 
