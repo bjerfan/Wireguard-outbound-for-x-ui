@@ -22,6 +22,14 @@ To reopen the installed copy, run `python3 -I /root/windscribe-3xui.py`.
 6. **Remove** one tunnel. First detach its routes and outbound in the panel. Type the interface name to confirm. Private backups remain under `/etc/wireguard/.windscribe-removed/`.
 7. **Schedule restarts** for one managed tunnel. Choose an interval of 1–10080 minutes, a daily time in 24-hour `HH:MM` on the server clock, or disable scheduling.
 
+8. **Restart now** restarts the selected tunnel only. It checks endpoint resolution first, then checks routing, source protection, exit IP and the handshake. It does not change the schedule. A restart can interrupt active connections.
+
+## Automatic DNS protection
+
+Run this version once on an existing installation. At startup it checks managed profiles, backs up profiles containing DNS directives under `/etc/wireguard/.windscribe-dns-backups/`, removes those directives and clears managed link DNS overrides in systemd-resolved. Custom configurations that cannot be validated are skipped with a warning. The migration does not restart the tunnel.
+
+Each managed wg-quick systemd service also strips DNS directives before starting and requests that systemd-resolved exclude its interface from default DNS routing. This covers boot, scheduled and manual systemd starts. Direct invocations of wg-quick bypass the systemd guard. Host DNS stays with the system resolver and may use the VPS provider. Other network managers, unrelated profiles and upstream outages can still affect DNS.
+
 ## Scheduled restarts
 
 Schedules are off by default. Option 7 displays the server clock and the selected timer. Each schedule uses its own systemd timer and survives reboot. Interval timing starts from timer activation and repeats after each run finishes. Missed daily runs are skipped. Switching profiles keeps the schedule. Removing the tunnel removes its timer.
