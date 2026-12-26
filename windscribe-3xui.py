@@ -2,7 +2,7 @@
 """Ubuntu native Windscribe installer. List, install, switch, restore, remove or print Freedom JSON."""
 import base64, configparser, ipaddress, json, os, re, secrets, shutil, signal
 import subprocess as sp
-import sys, tempfile
+import sys, tempfile, time
 from pathlib import Path
 
 WG = Path('/etc/wireguard')
@@ -151,7 +151,7 @@ def newslot():
         cfg,guard,dep=paths(dev)
         if t in reserved or dev in links or any(os.path.lexists(p) for p in (cfg,guard,dep.parent)):
             continue
-        if any(os.path.lexists(p) for p in schedule_paths(dev)):
+        if any(os.path.lexists(p) for p in schedule_paths(dev)+watch_paths(dev)):
             continue
         if any(s in units for s in (dev+'-killswitch.service','wg-quick@'+dev+'.service')):
             continue
@@ -186,6 +186,221 @@ def show(dev,ip,existing=False):
         print('Append as a separate outbound. Keep the existing default first.')
     print('Check balancer prefixes and test one client before migrating any rules.\n')
     print(json.dumps(outbound(dev,ip),indent=2))
+
+def watch_paths(dev):
+    schedule_paths(dev)  # Validate the interface name before building paths.
+    stem='windscribe-watch-'+dev
+    return UNITS/(stem+'.timer'),UNITS/(stem+'.service'),WG/('.'+stem+'.py')
+
+def watch_units(dev):
+    timer,service,script=watch_paths(dev)
+    return f"""[Unit]
+Description=Monitor Windscribe {dev}
+
+[Timer]
+OnActiveSec=15s
+OnUnitInactiveSec=60s
+AccuracySec=2s
+Unit={service.name}
+
+[Install]
+WantedBy=timers.target
+""",f"""[Unit]
+Description=Check Windscribe {dev} connectivity
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I -u {script} --watch {dev}
+TimeoutStartSec=180s
+"""
+
+def watch_present(dev):
+    files=watch_paths(dev)
+    if not any(os.path.lexists(f) for f in files):
+        return False
+    check(all(f.is_file() and not f.is_symlink() for f in files) and
+          tuple(f.read_text() for f in files[:2])==watch_units(dev),
+          'Unexpected watchdog files. Inspect them before changing the monitor.')
+    return True
+
+def watch_state(dev):
+    return Path('/run')/('windscribe-watch-'+dev+'.json')
+
+def watch_label(dev):
+    try:
+        if not watch_present(dev):
+            return 'off'
+        timer=watch_paths(dev)[0].name
+        if cmd('systemctl','is-active',timer,optional=True)!='active':
+            return 'inactive'
+        state=watch_state(dev)
+        if not state.exists():
+            return 'starting'
+        if time.time()-state.stat().st_mtime>240:
+            return 'stale'
+        return 'on: '+json.loads(state.read_text())['status']
+    except (OSError,ValueError,RuntimeError,KeyError):
+        return 'check files'
+
+def watch_config(dev,enable):
+    files=watch_paths(dev)
+    timer=files[0].name
+    exists=watch_present(dev)
+    if not exists and not enable:
+        print('Already off.')
+        return
+    if enable:
+        protect_dns(dev)
+        if not exists:
+            for unit in files[:2]:
+                check(not cmd('systemctl','show','-p','FragmentPath','--value',unit.name,optional=True),
+                      'Another systemd unit has the same name.')
+        bodies=(*watch_units(dev),Path(__file__).read_text(encoding='utf-8'))
+    previous=[p.read_text() for p in files] if exists else []
+    was_enabled=exists and cmd('systemctl','is-enabled',timer,optional=True)=='enabled'
+    was_active=exists and cmd('systemctl','is-active',timer,optional=True)=='active'
+    try:
+        if exists:
+            cmd('systemctl','disable','--now',timer)
+        for i,path in enumerate(files):
+            if enable:
+                replace_unit(path,bodies[i],0o600 if i==2 else 0o644)
+            else:
+                path.unlink()
+        cmd('systemctl','daemon-reload')
+        if enable:
+            cmd('systemctl','enable','--now',timer)
+            cmd('systemctl','is-active','--quiet',timer)
+            cmd('systemctl','is-enabled','--quiet',timer)
+    except BaseException:
+        cmd('systemctl','disable','--now',timer,optional=True)
+        for i,path in enumerate(files):
+            if exists:
+                replace_unit(path,previous[i],0o600 if i==2 else 0o644)
+            else:
+                path.unlink(missing_ok=True)
+        cmd('systemctl','daemon-reload')
+        if was_enabled:
+            cmd('systemctl','enable',timer)
+        if was_active:
+            cmd('systemctl','start',timer)
+        raise
+    if not enable or not exists:
+        watch_state(dev).unlink(missing_ok=True)
+    print(dev,'watchdog enabled at boot and running.' if enable else 'watchdog disabled.')
+
+def probe(dev=None,ip=None):
+    # First request is independent of host DNS. No redirects, proxies or insecure TLS.
+    for url in ('https://1.1.1.1/cdn-cgi/trace','https://checkip.amazonaws.com/'):
+        args=['curl','-q','-4','--noproxy','*','--connect-timeout','4','--max-time','7',
+              '--max-filesize','8192','-fsS']
+        if dev:
+            args+=['--interface',ip]
+        try:
+            body=cmd(*args,url,optional=True,timeout=9)
+            if 'cdn-cgi' in url:
+                body=next((line[3:] for line in body.splitlines() if line.startswith('ip=')),'')
+            if ipaddress.IPv4Address(body).is_global:
+                return True
+        except (ValueError,sp.TimeoutExpired):
+            pass
+    return False
+
+def watch_diagnostics(dev):
+    stamp=cmd('wg','show',dev,'latest-handshakes',optional=True).split()
+    age=str(max(0,int(time.time())-int(stamp[1])))+'s' if len(stamp)==2 and stamp[1].isdigit() and stamp[1]!='0' else 'unknown'
+    print('Last handshake age:',age)
+    try:
+        rows=[l.split() for l in Path('/proc/net/snmp').read_text().splitlines() if l.startswith('Udp:')]
+        stats=dict(zip(*rows))
+        print('Host UDP totals:',{k:stats.get(k) for k in ('RcvbufErrors','SndbufErrors')})
+    except (OSError,ValueError):
+        pass
+
+def watch_check(dev,automatic=False):
+    info,t,r=managed(dev)
+    ip=info[0]
+    unit='wg-quick@'+dev+'.service'
+    state=watch_state(dev)
+    now=int(time.monotonic())
+    previous=json.loads(state.read_text()) if automatic and state.is_file() else {}
+    last=previous.get('restart',-1000)
+    failures=0
+    def report(status,message):
+        print(dev,message)
+        if automatic:
+            replace_unit(state,json.dumps(dict(status=status,failures=failures,restart=last,
+                                                tick=now,ip=ip,session=session)),0o600)
+    session=cmd('systemctl','show','--property=InvocationID','--value',unit,optional=True)
+    active=cmd('systemctl','show','--property=ActiveState','--value',unit,optional=True)
+    if active!='active':
+        return report('stopped','Service '+(active or 'unknown')+'. No automatic start.')
+    def safe():
+        if [d for d,a in addresses() if a==ip]!=[dev]:
+            return False
+        rules=cmd('ip','-4','rule','show').splitlines()
+        route=cmd('ip','-4','route','get','1.1.1.1','from',ip,optional=True)
+        return (' dev '+dev+' ' in ' '+route+' ' and
+                any(l.startswith(str(r+1)+':') and 'from '+ip+' ' in l and 'prohibit' in l for l in rules)
+                and cmd('wg','show',dev,'public-key',optional=True)==cmd('wg','pubkey',data=info[2]+'\n'))
+    if not safe():
+        return report('check routing','Missing or mismatched address, route, key or source guard. No probes or restart.')
+    if probe(dev,ip):
+        return report('OK','Tunnel HTTPS OK.')
+    watch_diagnostics(dev)
+    if not probe():
+        return report('host failure','Ordinary HTTPS also failed. Restart skipped.')
+    host=info[1].rsplit(':',1)[0]
+    try:
+        dns=cmd('getent','ahostsv4',host,timeout=7,optional=True)
+    except sp.TimeoutExpired:
+        dns=''
+    if not dns:
+        return report('DNS failure','Endpoint DNS failed. Restart skipped.')
+    if not automatic:
+        return report('failed','Tunnel HTTPS failed; ordinary HTTPS works. Diagnostic only.')
+    if previous.get('ip')==ip and previous.get('session')==session and 0<=now-previous['tick']<=180:
+        failures=previous.get('failures',0)
+    failures=min(3,failures+1)
+    if failures<3:
+        return report('fail '+str(failures)+'/3','Both tunnel probes failed: '+str(failures)+'/3.')
+    if now-last<900:
+        return report('cooldown','Still failing. Automatic restart limited to once per 15 minutes.')
+    if not safe() or not session or session!=cmd('systemctl','show','--property=InvocationID','--value',unit):
+        failures=0
+        return report('changed','Interface or service changed. Restart skipped.')
+    if probe(dev,ip):
+        failures=0
+        return report('OK','Connection recovered before restart.')
+    last=now
+    failures=0
+    report('restarting','Three failed checks. Restarting selected tunnel only.')
+    try:
+        cmd('systemctl','try-restart',unit,timeout=75)
+        if safe() and probe(dev,ip):
+            return report('OK','Automatic restart restored HTTPS.')
+    except (RuntimeError,sp.TimeoutExpired):
+        pass
+    report('check failed','Restart did not restore verified connectivity. Inspect systemctl status '+unit)
+
+def watch_menu(dev):
+    print(dev,'watchdog:',watch_label(dev))
+    print('Checks every minute. Three failures can restart this tunnel and interrupt its connections.')
+    print('1  Enable or update watchdog\n2  Check now (no restart)\n3  Recent logs\n4  Disable watchdog\n0  Back')
+    choice=input('Option: ').strip()
+    if choice=='0':
+        return
+    if choice=='3':
+        print(cmd('journalctl','--no-pager','-n','25','-u',watch_paths(dev)[1].name))
+        return
+    check(choice in ('1','2','4'),'Invalid option.')
+    with tunnel_lock(dev):
+        if choice=='2':
+            watch_check(dev)
+        else:
+            watch_config(dev,choice=='1')
 
 def schedule_paths(dev):
     check(re.fullmatch(r'wg-usa(?:[2-9]|[1-9][0-9]|100)?',dev),'Invalid managed interface.')
@@ -338,7 +553,7 @@ def tunnel_lock(dev):
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     except BlockingIOError:
         lock.close()
-        raise RuntimeError('A scheduled restart is in progress. Try again shortly.')
+        raise RuntimeError('Another tunnel operation is in progress. Try again shortly.')
     return lock
 
 def managed_names():
@@ -350,7 +565,7 @@ def managed_names():
 def inventory():
     names=managed_names()
     print('\nManaged Windscribe tunnels')
-    print(f'{"#":<4}{"Interface":<14}{"Tunnel":<11}{"Guard":<11}{"IPv4":<17}{"3x-ui tag":<21}{"Restart":<29}Endpoint')
+    print(f'{"#":<4}{"Interface":<14}{"Tunnel":<11}{"Guard":<11}{"IPv4":<17}{"3x-ui tag":<21}{"Restart":<29}{"Watchdog":<21}Endpoint')
     for i,dev in enumerate(names,1):
         try:
             ip,endpoint=profile(paths(dev)[0])[:2]
@@ -359,7 +574,7 @@ def inventory():
         state,guard=[cmd('systemctl','show','--property=ActiveState','--value',svc,
                          optional=True) or '?' for svc in
                          ('wg-quick@'+dev+'.service',dev+'-killswitch.service')]
-        print(f'{i:<4}{dev:<14}{state:<11}{guard:<11}{ip:<17}{outbound(dev,ip)["tag"]:<21}{describe_schedule(dev):<29}{endpoint}')
+        print(f'{i:<4}{dev:<14}{state:<11}{guard:<11}{ip:<17}{outbound(dev,ip)["tag"]:<21}{describe_schedule(dev):<29}{watch_label(dev):<21}{endpoint}')
     if not names:
         print('No managed tunnels. Choose option 1 to install one.')
     other={p.stem for p in WG.glob('*.conf')}
@@ -510,7 +725,9 @@ def remove_tunnel(dev):
 def finish_removal(dev,ip,t,r,cfg,unit,dep,tunnel,guard):
     scheduled=read_schedule(dev)
     pair=schedule_paths(dev) if scheduled else ()
-    services=(guard,tunnel)+tuple(p.name for p in pair[:1])
+    watch=watch_paths(dev) if watch_present(dev) else ()
+    timers=pair[:1]+watch[:1]
+    services=(guard,tunnel)+tuple(p.name for p in timers)
     def links():
         return {i['ifname'] for i in json.loads(cmd('ip','-j','link','show'))}
     def active(svc):
@@ -527,15 +744,15 @@ def finish_removal(dev,ip,t,r,cfg,unit,dep,tunnel,guard):
     root=WG/'.windscribe-removed'
     root.mkdir(mode=0o700,exist_ok=True)
     backup=Path(tempfile.mkdtemp(prefix=dev+'-',dir=root))
-    files=(cfg,unit,dep)+pair
+    files=(cfg,unit,dep)+pair+watch
     for f in files:
         filesafe(backup/f.name,f.read_text())
     print('Private backup:',backup)
     history=backup_dir(dev)
     moved=False
     try:
-        if scheduled:
-            cmd('systemctl','stop',pair[0].name)
+        for timer in timers:
+            cmd('systemctl','stop',timer.name)
         cmd('systemctl','stop',tunnel,timeout=60)
         check(dev not in links(),'Interface still exists. Keeping protection.')
         cmd('systemctl','stop',guard)
@@ -557,7 +774,7 @@ def finish_removal(dev,ip,t,r,cfg,unit,dep,tunnel,guard):
         dep.parent.mkdir(mode=0o755,exist_ok=True)
         for f in files:
             if not f.exists():
-                filesafe(f,(backup/f.name).read_text(),0o600 if f==cfg else 0o644)
+                filesafe(f,(backup/f.name).read_text(),0o600 if f==cfg or f.suffix=='.py' else 0o644)
         if moved:
             (backup/'history').rename(history)
         cmd('systemctl','daemon-reload')
@@ -566,6 +783,8 @@ def finish_removal(dev,ip,t,r,cfg,unit,dep,tunnel,guard):
         for svc in running:
             cmd('systemctl','start',svc,timeout=60)
         raise
+    if watch:
+        watch_state(dev).unlink(missing_ok=True)
     print(dev,'removed. To reinstall, choose option 1 and supply',backup/cfg.name)
 
 def switch(dev,src):
@@ -746,7 +965,7 @@ def tunnel_actions():
             return
         while True:
             print(f'\nSelected tunnel: {dev}')
-            print('1  Restart now\n2  Schedule restart\n3  Show 3x-ui JSON\n0  Back to tunnel list')
+            print('1  Restart now\n2  Schedule restart\n3  Show 3x-ui JSON\n4  Watchdog and automatic recovery\n0  Back to tunnel list')
             choice=input('Action: ').strip()
             if choice=='0':
                 break
@@ -756,8 +975,10 @@ def tunnel_actions():
                 schedule_menu(dev)
             elif choice=='3':
                 show(dev,profile(paths(dev)[0])[0],True)
+            elif choice=='4':
+                watch_menu(dev)
             else:
-                print('Choose 1, 2, 3 or 0.')
+                print('Choose 1, 2, 3, 4 or 0.')
 
 def main_menu():
     while True:
@@ -775,6 +996,13 @@ def main():
     import fcntl
     check(sys.platform=='linux' and os.geteuid()==0,'Run with sudo on the Ubuntu VPS.')
     check(Path('/run/systemd/system').is_dir(),'Requires a systemd host.')
+    if len(sys.argv)==3 and sys.argv[1]=='--watch':
+        dev=sys.argv[2]
+        check(dev in managed_names(),'Unknown managed interface.')
+        with tunnel_lock(dev):
+            if watch_present(dev):
+                watch_check(dev,automatic=True)
+        return
     lock=open('/run/windscribe-native-install.lock','a')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     protect_existing()
