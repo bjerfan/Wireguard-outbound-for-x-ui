@@ -14,15 +14,20 @@ To reopen the installed copy, run `python3 -I /root/windscribe-3xui.py`.
 
 ## Manage tunnels
 
-1. **Add** a first or additional tunnel. Enter the path to a Windscribe WireGuard file or a directory containing exactly one `.conf`. Give each active tunnel a unique keypair and IPv4 address.
-2. **Switch** the selected tunnel to another profile. Connections on that tunnel may drop. Update `sendThrough` in the panel if the address changes.
-3. **Restore** a previous profile for the selected tunnel. Check the printed JSON against the panel.
-4. **Print JSON** for the selected tunnel.
-5. **List** managed tunnels, service states, addresses, suggested tags, restart schedules and endpoints.
-6. **Remove** one tunnel. First detach its routes and outbound in the panel. Type the interface name to confirm. Private backups remain under `/etc/wireguard/.windscribe-removed/`.
-7. **Schedule restarts** for one managed tunnel. Choose an interval of 1–10080 minutes, a daily time in 24-hour `HH:MM` on the server clock, or disable scheduling.
+- **1 · Add** a first or additional tunnel. Enter the path to a Windscribe WireGuard file or a directory containing exactly one `.conf`. Give each active tunnel a unique keypair and IPv4 address.
+- **2 · Switch** the selected tunnel to another profile. Connections on that tunnel may drop. Update `sendThrough` in the panel if the address changes.
+- **3 · Restore** a previous profile for the selected tunnel. Check the printed JSON against the panel.
+- **5 · List and manage tunnels** shows each interface, service state, address, tag, schedule and endpoint. Select a tunnel by number to open its actions.
+- **6 · Remove** one tunnel. First detach its routes and outbound in the panel. Type the interface name to confirm. Private backups remain under `/etc/wireguard/.windscribe-removed/`.
 
-8. **Restart now** restarts the selected tunnel only. It checks endpoint resolution first, then checks routing, source protection, exit IP and the handshake. It does not change the schedule. A restart can interrupt active connections.
+### Option 5 · Selected tunnel
+
+| Action | Effect |
+| --- | --- |
+| 1 · Restart now | Restart this tunnel and check routing, source protection, exit IP and handshake. This interrupts its active connections and preserves its schedule. |
+| 2 · Schedule restart | Choose an interval of 1–10080 minutes, a daily time in 24-hour `HH:MM` on the server clock, or disable scheduling. |
+| 3 · Show 3x-ui JSON | Print the selected tunnel’s Freedom outbound for the panel. |
+| 0 · Back | Return to the list to select another tunnel. Enter 0 again to return to the main menu. |
 
 ## Automatic DNS protection
 
