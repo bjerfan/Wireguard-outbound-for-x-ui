@@ -147,6 +147,8 @@ def newslot():
         cfg,guard,dep=paths(dev)
         if t in reserved or dev in links or any(os.path.lexists(p) for p in (cfg,guard,dep.parent)):
             continue
+        if any(os.path.lexists(p) for p in schedule_paths(dev)):
+            continue
         if any(s in units for s in (dev+'-killswitch.service','wg-quick@'+dev+'.service')):
             continue
         if re.search(rf'(?m)^({r}|{r+1}):|\b{t}\b',rules+'\n'+routes):
@@ -181,12 +183,164 @@ def show(dev,ip,existing=False):
     print('Check balancer prefixes and test one client before migrating any rules.\n')
     print(json.dumps(outbound(dev,ip),indent=2))
 
+def schedule_paths(dev):
+    check(re.fullmatch(r'wg-usa(?:[2-9]|[1-9][0-9]|100)?',dev),'Invalid managed interface.')
+    return tuple(UNITS/f'windscribe-restart-{dev}.{suffix}' for suffix in ('timer','service'))
+
+def schedule_units(dev,spec):
+    timer,service=schedule_paths(dev)
+    if re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]',spec):
+        timing=f'OnCalendar=*-*-* {spec}:00'
+        label='daily at '+spec+' (server time)'
+    else:
+        check(re.fullmatch(r'[1-9][0-9]{0,4}',spec) and int(spec)<=10080,
+              'Enter 1 to 10080 whole minutes, or a valid 24-hour HH:MM.')
+        timing=f'OnActiveSec={spec}min\nOnUnitInactiveSec={spec}min'
+        label=f'every {spec} min'
+    return (f"""# Windscribe manager schedule {spec}
+[Unit]
+Description=Restart {dev} {label}
+
+[Timer]
+{timing}
+AccuracySec=1s
+Persistent=false
+Unit={service.name}
+
+[Install]
+WantedBy=timers.target
+""",f"""[Unit]
+Description=Restart active Windscribe interface {dev}
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/python3 -I -c "import socket,sys; host=next(line.split('=',1)[1].strip().rsplit(':',1)[0] for line in open('/etc/wireguard/{dev}.conf') if line.strip().lower().startswith('endpoint')); socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)"
+ExecStart=/usr/bin/flock -n -E 75 /run/windscribe-{dev}.lock /usr/bin/systemctl try-restart wg-quick@{dev}.service
+SuccessExitStatus=75
+TimeoutStartSec=3min
+""")
+
+def read_schedule(dev):
+    pair=schedule_paths(dev)
+    if not any(os.path.lexists(f) for f in pair):
+        return None
+    check(all(f.is_file() and not f.is_symlink() for f in pair),'Incomplete or linked schedule files.')
+    bodies=tuple(f.read_text() for f in pair)
+    spec=bodies[0].split('\n',1)[0].split(' ')[-1]
+    check(bodies==schedule_units(dev,spec),'Custom restart units found. No changes made.')
+    return spec
+
+def describe_schedule(dev):
+    try:
+        spec=read_schedule(dev)
+    except (OSError,ValueError,RuntimeError):
+        return 'check unit files'
+    if spec is None:
+        return 'off'
+    timer=schedule_paths(dev)[0].name
+    state=cmd('systemctl','show','--property=ActiveState','--value',timer,optional=True)
+    label='daily '+spec if ':' in spec else 'every '+spec+' min'
+    return label+' ('+(state or 'unknown')+')'
+
+def replace_unit(path,body):
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',newline='\n',
+                                     dir=path.parent,delete=False) as f:
+        f.write(body)
+    tmp=Path(f.name)
+    try:
+        tmp.chmod(0o644)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def set_schedule(dev,spec):
+    pair=schedule_paths(dev)
+    timer=pair[0].name
+    old=read_schedule(dev)
+    if not old and not spec:
+        print('Already off.')
+        return
+    if spec:
+        check(Path('/usr/bin/flock').is_file(),'Install util-linux for flock.')
+        managed(dev)
+        bodies=schedule_units(dev,spec)
+    if not old:
+        for unit in pair:
+            check(not cmd('systemctl','show','-p','FragmentPath','--value',unit.name,optional=True),
+                  'A unit with that name already exists outside the manager.')
+    was_enabled=old and cmd('systemctl','is-enabled',timer,optional=True)=='enabled'
+    was_active=old and cmd('systemctl','is-active',timer,optional=True)=='active'
+    try:
+        if old:
+            cmd('systemctl','disable','--now',timer)
+        for i,path in enumerate(pair):
+            if spec:
+                replace_unit(path,bodies[i])
+            else:
+                path.unlink()
+        cmd('systemctl','daemon-reload')
+        if spec:
+            cmd('systemctl','enable','--now',timer)
+            cmd('systemctl','is-active','--quiet',timer)
+            cmd('systemctl','is-enabled','--quiet',timer)
+    except BaseException:
+        print('Schedule change failed. Restoring previous timer settings.')
+        cmd('systemctl','disable','--now',timer,optional=True)
+        for i,path in enumerate(pair):
+            if old:
+                replace_unit(path,schedule_units(dev,old)[i])
+            else:
+                path.unlink(missing_ok=True)
+        cmd('systemctl','daemon-reload')
+        if was_enabled:
+            cmd('systemctl','enable',timer)
+        if was_active:
+            cmd('systemctl','start',timer)
+        raise
+    print(dev,'restart schedule:',describe_schedule(dev))
+
+def schedule_menu(dev):
+    timer=schedule_paths(dev)[0].name
+    def status():
+        print(cmd('systemctl','list-timers','--all','--no-pager',timer,optional=True))
+    print(dev,'restart schedule:',describe_schedule(dev))
+    print('Server clock:',cmd('date','+%F %T %Z %z'))
+    if read_schedule(dev):
+        status()
+    print('Restarts interrupt this tunnel. Stopped tunnels and unresolved endpoints are skipped.')
+    print('1  Every N minutes\n2  Daily at HH:MM (server time)\n3  Disable schedule\n0  Back')
+    choice=input('Option: ').strip()
+    if choice=='0':
+        return
+    check(choice in ('1','2','3'),'Invalid option.')
+    spec=None
+    if choice=='1':
+        spec=input('Minutes between restarts (1-10080): ').strip()
+        check(re.fullmatch('[1-9][0-9]{0,4}',spec),'Enter a whole number of minutes.')
+    if choice=='2':
+        spec=input('Daily time (24-hour HH:MM): ').strip()
+        check(':' in spec,'Expected HH:MM.')
+    with tunnel_lock(dev):
+        set_schedule(dev,spec)
+    if spec:
+        status()
+
+def tunnel_lock(dev):
+    import fcntl
+    lock=open('/run/windscribe-'+dev+'.lock','a')
+    try:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise RuntimeError('A scheduled restart is in progress. Try again shortly.')
+    return lock
+
 def inventory():
     names=sorted((p.stem for p in WG.glob('wg-usa*.conf')
         if re.fullmatch(r'wg-usa(?:[2-9]|[1-9][0-9]|100)?',p.stem)
         and all(f.is_file() for f in paths(p.stem))),key=lambda d:int(d[6:] or 1))
     print('\nManaged Windscribe tunnels')
-    print(f'{"#":<4}{"Interface":<14}{"Tunnel":<11}{"Guard":<11}{"IPv4":<17}{"3x-ui tag":<21}Endpoint')
+    print(f'{"#":<4}{"Interface":<14}{"Tunnel":<11}{"Guard":<11}{"IPv4":<17}{"3x-ui tag":<21}{"Restart":<29}Endpoint')
     for i,dev in enumerate(names,1):
         try:
             ip,endpoint=profile(paths(dev)[0])[:2]
@@ -195,7 +349,7 @@ def inventory():
         state,guard=[cmd('systemctl','show','--property=ActiveState','--value',svc,
                          optional=True) or '?' for svc in
                          ('wg-quick@'+dev+'.service',dev+'-killswitch.service')]
-        print(f'{i:<4}{dev:<14}{state:<11}{guard:<11}{ip:<17}{outbound(dev,ip)["tag"]:<21}{endpoint}')
+        print(f'{i:<4}{dev:<14}{state:<11}{guard:<11}{ip:<17}{outbound(dev,ip)["tag"]:<21}{describe_schedule(dev):<29}{endpoint}')
     if not names:
         print('No managed tunnels. Choose option 1 to install one.')
     other={p.stem for p in WG.glob('*.conf')}
@@ -254,14 +408,21 @@ def remove_tunnel(dev):
     if input('Type '+dev+' to confirm removal: ').strip()!=dev:
         print('Cancelled. No changes.')
         return
+    with tunnel_lock(dev):
+        finish_removal(dev,ip,t,r,cfg,unit,dep,tunnel,guard)
+
+def finish_removal(dev,ip,t,r,cfg,unit,dep,tunnel,guard):
+    scheduled=read_schedule(dev)
+    pair=schedule_paths(dev) if scheduled else ()
+    services=(guard,tunnel)+tuple(p.name for p in pair[:1])
     def links():
         return {i['ifname'] for i in json.loads(cmd('ip','-j','link','show'))}
     def active(svc):
         state=cmd('systemctl','show','--property=ActiveState','--value',svc)
         check(state in ('active','inactive','failed'),'Wait for service transition to finish.')
         return state=='active'
-    running=[s for s in (guard,tunnel) if active(s)]
-    enabled=[s for s in (guard,tunnel) if cmd('systemctl','is-enabled',s,optional=True)=='enabled']
+    running=[s for s in services if active(s)]
+    enabled=[s for s in services if cmd('systemctl','is-enabled',s,optional=True)=='enabled']
     if dev in links():
         check(tunnel in running and (dev,ip) in addresses() and
               cmd('wg','show',dev,'public-key')==cmd('wg','pubkey',data=old[2]+'\n'),
@@ -270,13 +431,15 @@ def remove_tunnel(dev):
     root=WG/'.windscribe-removed'
     root.mkdir(mode=0o700,exist_ok=True)
     backup=Path(tempfile.mkdtemp(prefix=dev+'-',dir=root))
-    files=(cfg,unit,dep)
+    files=(cfg,unit,dep)+pair
     for f in files:
         filesafe(backup/f.name,f.read_text())
     print('Private backup:',backup)
     history=backup_dir(dev)
     moved=False
     try:
+        if scheduled:
+            cmd('systemctl','stop',pair[0].name)
         cmd('systemctl','stop',tunnel,timeout=60)
         check(dev not in links(),'Interface still exists. Keeping protection.')
         cmd('systemctl','stop',guard)
@@ -346,7 +509,8 @@ def switch(dev,src):
     print('Only this tunnel will restart. Existing connections through it may drop.')
     if ip!=old[0]:
         print('After success update sendThrough in the existing 3x-ui outbound.')
-    install(info,(dev,t,r),normal,default,old)
+    with tunnel_lock(dev):
+        install(info,(dev,t,r),normal,default,old)
 
 def backup_dir(dev):
     return WG/'.windscribe-backups'/dev
@@ -488,17 +652,20 @@ def main():
     if len(sys.argv)==1:
         print('1  Add a new tunnel (first or additional)\n2  Switch config on an existing tunnel\n'
               '3  Restore the previous profile\n4  Print current 3x-ui JSON\n'
-              '5  List existing tunnels\n6  Remove one tunnel\n0  Exit')
+              '5  List existing tunnels\n6  Remove one tunnel\n7  Schedule restarts for one tunnel\n0  Exit')
         action=input('Option: ').strip()
         if action=='0':
             return
         if action=='5':
             inventory()
             return
-        check(action in ('1','2','3','4','6'),'Unknown option.')
+        check(action in ('1','2','3','4','6','7'),'Unknown option.')
         if action!='1':
             dev=select_tunnel()
             if dev is None:
+                return
+            if action=='7':
+                schedule_menu(dev)
                 return
             if action=='6':
                 remove_tunnel(dev)
