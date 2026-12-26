@@ -27,7 +27,18 @@ To reopen the installed copy, run `python3 -I /root/windscribe-3xui.py`.
 | 1 · Restart now | Restart this tunnel and check routing, source protection, exit IP and handshake. This interrupts its active connections and preserves its schedule. |
 | 2 · Schedule restart | Choose an interval of 1–10080 minutes, a daily time in 24-hour `HH:MM` on the server clock, or disable scheduling. |
 | 3 · Show 3x-ui JSON | Print the selected tunnel’s Freedom outbound for the panel. |
+| 4 · Watchdog | Enable, run a diagnostic check, view recent logs or disable automatic recovery for this tunnel. |
 | 0 · Back | Return to the list to select another tunnel. Enter 0 again to return to the main menu. |
+
+## Automatic recovery
+
+Choose **5 → tunnel number → 4**. Option **2** runs an immediate diagnostic without restarting. Option **1** installs or updates that tunnel’s systemd watchdog and enables it at boot. Option **3** shows logs and **4** disables monitoring. After downloading an updated manager, choose Enable or update again to refresh the watchdog’s private worker copy.
+
+The first check runs after about 15 seconds. Subsequent checks run about 60 seconds after the last check finishes. The worker checks the source guard, key and route before sending HTTPS requests from the tunnel IPv4 address to Cloudflare (1.1.1.1) and, if needed, checkip.amazonaws.com. Either successful probe counts as healthy. These services see the requesting public address. On failure it logs handshake age and host UDP counters, checks ordinary HTTPS without the tunnel binding and checks VPN endpoint DNS.
+
+Three consecutive failed rounds with healthy ordinary connectivity and endpoint DNS trigger a final probe. If that still fails, the worker tries to restart just the selected active tunnel and checks HTTPS again. Automatic attempts are limited to one every 15 minutes per tunnel. They interrupt sessions on that tunnel. A stopped service, missing source protection, changed identity or unhealthy host requires investigation. Scheduled restarts are independent. Disable fixed schedules if you only want failure-based recovery.
+
+The watchdog tests the native tunnel, not Xray rules or individual sites. Inspect a tunnel with `journalctl -u windscribe-watch-wg-usa.service -n 40 --no-pager` or `systemctl list-timers windscribe-watch-wg-usa.timer`. Replace `wg-usa` with its actual name. Switching profiles keeps monitoring enabled. Removing a tunnel removes its worker and timer.
 
 ## Automatic DNS protection
 
