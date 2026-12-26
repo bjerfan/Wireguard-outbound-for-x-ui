@@ -123,6 +123,10 @@ WantedBy=multi-user.target
     dep=f"""[Unit]
 Requires={dev}-killswitch.service
 After={dev}-killswitch.service
+
+[Service]
+ExecStartPre=/usr/bin/sed -i "/^[[:space:]]*DNS[[:space:]]*=/Id" /etc/wireguard/{dev}.conf
+ExecStartPost=-/usr/bin/resolvectl default-route {dev} no
 """
     return config,unit,dep
 
@@ -242,13 +246,13 @@ def describe_schedule(dev):
     label='daily '+spec if ':' in spec else 'every '+spec+' min'
     return label+' ('+(state or 'unknown')+')'
 
-def replace_unit(path,body):
+def replace_unit(path,body,mode=0o644):
     with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',newline='\n',
                                      dir=path.parent,delete=False) as f:
         f.write(body)
     tmp=Path(f.name)
     try:
-        tmp.chmod(0o644)
+        tmp.chmod(mode)
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -321,6 +325,8 @@ def schedule_menu(dev):
         spec=input('Daily time (24-hour HH:MM): ').strip()
         check(':' in spec,'Expected HH:MM.')
     with tunnel_lock(dev):
+        if spec:
+            protect_dns(dev)
         set_schedule(dev,spec)
     if spec:
         status()
@@ -335,10 +341,14 @@ def tunnel_lock(dev):
         raise RuntimeError('A scheduled restart is in progress. Try again shortly.')
     return lock
 
-def inventory():
-    names=sorted((p.stem for p in WG.glob('wg-usa*.conf')
+def managed_names():
+    return sorted((p.stem for p in WG.glob('wg-usa*.conf')
         if re.fullmatch(r'wg-usa(?:[2-9]|[1-9][0-9]|100)?',p.stem)
         and all(f.is_file() for f in paths(p.stem))),key=lambda d:int(d[6:] or 1))
+
+
+def inventory():
+    names=managed_names()
     print('\nManaged Windscribe tunnels')
     print(f'{"#":<4}{"Interface":<14}{"Tunnel":<11}{"Guard":<11}{"IPv4":<17}{"3x-ui tag":<21}{"Restart":<29}Endpoint')
     for i,dev in enumerate(names,1):
@@ -374,7 +384,91 @@ def matches_ip(p,ip):
     return re.search(r'(?im)^\s*Address\s*=[^\n#]*?(?<![\d.])'+re.escape(ip)+r'(?![\d.])',
                      p.read_text(errors='replace'))
 
-def managed(dev):
+DNS_LINE=re.compile(r'(?im)^[ \t]*dns[ \t]*=[^\n]*(?:\n|$)')
+
+def protect_dns(dev):
+    old,t,r=managed(dev,allow_dns=True)
+    cfg,_,dep=paths(dev)
+    raw=cfg.read_text()
+    clean=DNS_LINE.sub('',raw)
+    if clean!=raw:
+        root=WG/'.windscribe-dns-backups'
+        root.mkdir(mode=0o700,exist_ok=True)
+        backup=root/(dev+'-'+secrets.token_hex(6)+'.bak')
+        filesafe(backup,raw)
+        replace_unit(cfg,clean,0o600)
+        print(dev,'removed DNS directive. Private backup:',backup)
+    target=render(old,dev,t,r)[2]
+    if dep.read_text()!=target:
+        previous=dep.read_text()
+        replace_unit(dep,target)
+        try:
+            cmd('systemctl','daemon-reload')
+        except BaseException:
+            replace_unit(dep,previous)
+            raise
+        print(dev,'installed startup DNS protection.')
+    if (dev,old[0]) in addresses() and shutil.which('resolvectl') and cmd(
+            'systemctl','is-active','systemd-resolved.service',optional=True)=='active':
+        # Only reset the selected managed link, never the main interface.
+        servers=cmd('resolvectl','dns',dev,timeout=6).partition(':')[2].strip()
+        domains=cmd('resolvectl','domain',dev,timeout=6).partition(':')[2].strip()
+        if servers or domains:
+            cmd('resolvectl','revert',dev,timeout=6)
+            print(dev,'cleared its runtime resolver settings.')
+            cmd('resolvectl','flush-caches',optional=True,timeout=6)
+        cmd('resolvectl','default-route',dev,'no',timeout=6)
+        for key in ('dns','domain'):
+            value=cmd('resolvectl',key,dev,timeout=6).partition(':')[2].strip()
+            check(not value,dev+' still has '+key+' settings. Check the network manager.')
+    return old
+
+def protect_existing():
+    names=managed_names()
+    if not names:
+        return
+    failed=[]
+    for dev in names:
+        try:
+            with tunnel_lock(dev):
+                protect_dns(dev)
+        except (RuntimeError,OSError,sp.TimeoutExpired) as e:
+            failed.append(dev)
+            print(dev,'check failed:',str(e) if isinstance(e,RuntimeError) else type(e).__name__)
+    if failed:
+        print('DNS protection skipped for:',', '.join(failed))
+
+def restart_now(dev):
+    with tunnel_lock(dev):
+        info=protect_dns(dev)
+        ip,endpoint=info[:2]
+        service='wg-quick@'+dev+'.service'
+        host=endpoint.rsplit(':',1)[0]
+        try:
+            resolved=cmd('getent','ahostsv4',host,optional=True,timeout=8)
+        except sp.TimeoutExpired:
+            resolved=''
+        check(resolved,'Endpoint DNS failed. '+dev+' was not restarted.')
+        check(not any(d!=dev and a==ip for d,a in addresses()),'Duplicate IP. Restart cancelled.')
+        if (dev,ip) not in addresses():
+            check(dev not in {i['ifname'] for i in json.loads(cmd('ip','-j','link','show'))},
+                  'Unexpected live interface. Restart cancelled.')
+        else:
+            check(cmd('wg','show',dev,'public-key')==cmd('wg','pubkey',data=info[2]+'\n'),
+                  'WireGuard identity mismatch. Restart cancelled.')
+        default=cmd('ip','-4','route','show','default')
+        check(default,'Missing IPv4 default route.')
+        normal=public()
+        print('Restarting',dev,'only...')
+        cmd('systemctl','restart',service,timeout=60)
+        cmd('systemctl','is-active','--quiet',service)
+        cmd('systemctl','is-active','--quiet',dev+'-killswitch.service')
+        check(any('from '+ip+' ' in l and 'prohibit' in l for l in
+                  cmd('ip','-4','rule','show').splitlines()),'Source guard missing after restart.')
+        verify(dev,ip,normal,default)
+        print(dev,'restart verified. Schedule unchanged.')
+
+def managed(dev,allow_dns=False):
     cfg,unit,dep=paths(dev)
     check(all(f.is_file() and not f.is_symlink() for f in (cfg,unit,dep)) and
           not dep.parent.is_symlink(),'Unexpected managed file layout.')
@@ -383,13 +477,15 @@ def managed(dev):
     check(0<=n<100,'Unknown tunnel number.')
     t,r=51888+n,10088+2*n
     current=cfg.read_text()
+    if allow_dns:
+        current=DNS_LINE.sub("",current)
     expected=render(old,dev,t,r)
     def lines(text):
         return [re.sub(r'\s*=\s*','=',l.strip(),count=1) for l in text.splitlines()
                 if l.strip() and not l.strip().startswith(('#',';'))]
     check(lines(current)==lines(expected[0]),'Refusing to overwrite custom settings or hooks.')
     guardtext=unit.read_text()
-    check(lines(dep.read_text())==lines(expected[2]) and
+    check(lines(dep.read_text()) in (lines(expected[2]),lines(expected[2].split("[Service]")[0])) and
           (lines(guardtext)==lines(expected[1]) or
            (f'priority {r+1} from {old[0]}/32 prohibit' in guardtext and
             'ExecStart=/bin/sh -ec ' in guardtext and 'ip -4 rule show' in guardtext)),
@@ -397,7 +493,7 @@ def managed(dev):
     return old,t,r
 
 def remove_tunnel(dev):
-    old,t,r=managed(dev)
+    old,t,r=managed(dev,allow_dns=True)
     ip=old[0]
     cfg,unit,dep=paths(dev)
     tunnel='wg-quick@'+dev+'.service'
@@ -649,21 +745,29 @@ def main():
     check(Path('/run/systemd/system').is_dir(),'Requires a systemd host.')
     lock=open('/run/windscribe-native-install.lock','a')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    protect_existing()
     if len(sys.argv)==1:
         print('1  Add a new tunnel (first or additional)\n2  Switch config on an existing tunnel\n'
               '3  Restore the previous profile\n4  Print current 3x-ui JSON\n'
-              '5  List existing tunnels\n6  Remove one tunnel\n7  Schedule restarts for one tunnel\n0  Exit')
+              '5  List existing tunnels\n6  Remove one tunnel\n7  Schedule restarts for one tunnel\n'
+              '8  Restart now (one tunnel)\n0  Exit')
         action=input('Option: ').strip()
         if action=='0':
             return
         if action=='5':
             inventory()
             return
-        check(action in ('1','2','3','4','6','7'),'Unknown option.')
+        check(action in ('1','2','3','4','6','7','8'),'Unknown option.')
         if action!='1':
             dev=select_tunnel()
             if dev is None:
                 return
+            if action=='8':
+                restart_now(dev)
+                return
+            if action in ('2','3'):
+                with tunnel_lock(dev):
+                    protect_dns(dev)
             if action=='7':
                 schedule_menu(dev)
                 return
