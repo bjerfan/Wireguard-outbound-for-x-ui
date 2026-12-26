@@ -739,6 +739,38 @@ systemctl daemon-reload
             print('Tunnel IP unchanged. No 3x-ui address update needed.')
     show(dev,ip,bool(old))
 
+def tunnel_actions():
+    while True:
+        dev=select_tunnel()
+        if dev is None:
+            return
+        while True:
+            print(f'\nSelected tunnel: {dev}')
+            print('1  Restart now\n2  Schedule restart\n3  Show 3x-ui JSON\n0  Back to tunnel list')
+            choice=input('Action: ').strip()
+            if choice=='0':
+                break
+            if choice=='1':
+                restart_now(dev)
+            elif choice=='2':
+                schedule_menu(dev)
+            elif choice=='3':
+                show(dev,profile(paths(dev)[0])[0],True)
+            else:
+                print('Choose 1, 2, 3 or 0.')
+
+def main_menu():
+    while True:
+        print('\n1  Add a new tunnel (first or additional)\n2  Switch config on an existing tunnel\n'
+              '3  Restore the previous profile\n5  List and manage tunnels\n6  Remove one tunnel\n0  Exit')
+        action=input('Option: ').strip()
+        if action=='5':
+            tunnel_actions()
+        elif action in ('0','1','2','3','6'):
+            return action
+        else:
+            print('For restart, scheduling or JSON, choose option 5.')
+
 def main():
     import fcntl
     check(sys.platform=='linux' and os.geteuid()==0,'Run with sudo on the Ubuntu VPS.')
@@ -747,35 +779,18 @@ def main():
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     protect_existing()
     if len(sys.argv)==1:
-        print('1  Add a new tunnel (first or additional)\n2  Switch config on an existing tunnel\n'
-              '3  Restore the previous profile\n4  Print current 3x-ui JSON\n'
-              '5  List existing tunnels\n6  Remove one tunnel\n7  Schedule restarts for one tunnel\n'
-              '8  Restart now (one tunnel)\n0  Exit')
-        action=input('Option: ').strip()
+        action=main_menu()
         if action=='0':
             return
-        if action=='5':
-            inventory()
-            return
-        check(action in ('1','2','3','4','6','7','8'),'Unknown option.')
         if action!='1':
             dev=select_tunnel()
             if dev is None:
                 return
-            if action=='8':
-                restart_now(dev)
-                return
             if action in ('2','3'):
                 with tunnel_lock(dev):
                     protect_dns(dev)
-            if action=='7':
-                schedule_menu(dev)
-                return
             if action=='6':
                 remove_tunnel(dev)
-                return
-            if action=='4':
-                show(dev,profile(paths(dev)[0])[0],True)
                 return
             if action=='3':
                 backups=list(backup_dir(dev).glob('saved-*/'+dev+'.conf'))
